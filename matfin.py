@@ -1,28 +1,160 @@
+"""MatFin
+=====
+
+Contém
+  1. Classe Projeto para simulação de projetos financeiros
+  2. Classe CompararProjeto para comparação de projetos financeiros
+
+Como usar esta documentação
+---------------------------
+A documentação está disponível em duas formas: docstrings fornecida
+junto ao código, e um guia de referência, disponível no endereço
+da `wiki <https://github.com/aks-nogueira/maths.py/wiki>`_.
+
+Os exemplos desta docstring assumem que `matfin` foi importado como ``mf``::
+
+  >>> import matfin as mf
+
+Exemplos
+--------
+
+  >>> tma = 0.20
+  >>> fluxo = [-1000,350,350,350,350]
+  >>> a = Projeto(fluxo, 500, 0.15, 0.10, 3)
+
+  >>> print(p.calcular_vpl(tma))
+
+  >>> b = Projeto(fluxo, 400, 0.12, 0.10, 2.5)
+  >>> b.adicionar_fluxo_pontual(-200,0)
+  >>> b.adicionar_fluxo_uniforme(50,4)
+
+  >>> ab = CompararProjetos(dict(A=a, B=b), tma)
+
+  >>> print(ab.comparar_vpl(tma))
+
+Classes disponíveis
+-------------------
+
+Projeto
+    Voltada à análise individual de viabilidade financeira.
+
+CompararProjetos
+    Voltada à análise comparativa de viabilidade financeira.
+
+Utilidades
+---------
+Testes
+    Permite testar as funcionalidades disponíveis."""
+
+__version__ = "1.1"
+
+# Versão 1.1 - 01/12/2025 - Implementação de Injeção de Dependência
+#   Revisão total do código da versão anterior.
+#   Adicionadas classes tipo Protocol: Acrescentador e Descontador.
+#   Modificações na classe Projeto:
+#     * Injeção de Dependência: método capitalizar se refere a protocolo tipo Acrescentador.
+#     * Injeção de Dependência: método descapitalizar se refere a protocolo tipo Descontador.
+#     * Ajuste do método init para refletir a injeção de dependência.
+#     * Transformação de funções em métodos.
+#   Modificações na classe CompararProjetos:
+#     * Ajustes para refletir a injeção de dependência na classe Projeto.
+#   Implementação de mensagens de Erro, e raise TypeError e raise ValueError apropriados.
+#   Ajuste e verificação dos testes para refletir a injeção de dependência.
+
+# Versão 1.0 - 25/11/2025
+#   Código original postado no repositório do GitHub.
+#   Classes Projeto e CompararProjetos funcionais.
+#   Documentação da Wiki disponível no repositório.
+
 import numpy as np
 from numpy.polynomial import Polynomial
+from typing import Any, Protocol
+
+############################################################
+# Mensagens de Erro
+
+ErrMsgTypeFluxo = "Tipo inválido de fluxo."
+ErrMsgTypeValores = "Tipo inválido de valores."
+ErrMsgNoTMA = "TMA não informada."
+
+############################################################
+# Classes acrescentadoras e descontadoras de juros começam aqui
+
+class _Acrescentador(Protocol):
+    def acrescentar(valor:float, taxa:float, periodos:float) -> tuple[float,float]: ...
+    """Retorna valor futuro ou montante."""
+
+class AcrescentadorSimples(_Acrescentador):
+    def acrescentar(C, i, n):
+        return C*(1+i*n)
+    
+class AcrescentadorComposto(_Acrescentador):
+    def acrescentar(C, i, n):
+        return C*(1+i)**n
+
+class _Descontador(Protocol):
+    def descontar(valor:float, taxa:float, periodos:int) -> tuple[float,float]: ...
+    """Retorna valor presente descontado."""
+
+class DescontoComercialSimples(_Descontador):
+    def descontar(vf, i, n):
+        return vf*(1-i*n)
+
+class DescontoComercialComposto(_Descontador):
+    def descontar(vf, i, n):
+        return vf*(1-i)**n
+
+class DescontoRacionalSimples(_Descontador):
+    """Descapitalização Simples, ou por dentro."""
+    def descontar(vf, i, n) -> float:
+        return vf/(1+i*n)
+
+class DescontoRacionalComposto(_Descontador):
+    """Descapitalização Composta."""
+    def descontar(vf, i, n) -> float:
+        return vf/(1+i)**n
+
+
+############################################################
+# Projeto: Classe para análise individual começa aqui
 
 class Projeto(object):
 
     # Função inicializadora
-    def __init__(self, fluxo:list, lcm:float, tr:float, tf:float, tmr:float, tma:float = None):
+    def __init__(self,
+                 fluxo: Any,
+                 metodo_capitalizacao: _Acrescentador,
+                 metodo_descapitalizacao: _Descontador,
+                 lcm: float,
+                 tr: float,
+                 tf: float,
+                 tmr: float,
+                 tma: float = None
+                 ) -> None:
         """
         Args:
             fluxo (list[float]): Fluxo de Caixa
+            metodo_capitalizacao (Acrescentador): Método de Capitalização
+            metodo_descapitalizacao (Descontador): Método de Descapitalização
             lcm (float): Lucro Contábil Médio
             tr (float): Taxa de Reinvestimento
             tf (float): Taxa de Financiamento (custo de capital)
             tmr (float): Tempo Máximo de Recuperação
             tma (float): Taxa Mínima de Atratividade
         """
-        
+
+        # Fluxos
+        self.fluxo_bruto = fluxo or [0]
+        self.fluxo_liquido = self._liquidar_fluxo(fluxo)
+
+        # Injeção do Acrescentador e do Descontador
+        self._capitalizar = metodo_capitalizacao.acrescentar
+        self._descapitalizar = metodo_descapitalizacao.descontar
+
         # Taxas
         self.tr = tr
         self.tf = tf
         self.tma = tma
-
-        # Fluxos
-        self.fluxo_bruto = fluxo or [0]
-        self.fluxo_liquido = self.liquidar(fluxo)
 
         # Outros atributos
         self.n = len(fluxo)
@@ -33,158 +165,135 @@ class Projeto(object):
 
 
     # Métodos de Update
-
-    def atualizar_fluxos(self, novo_bruto = None):
+    def _atualizar_fluxos(self, novo_bruto:list|None = None) -> None:
         if novo_bruto: self.fluxo_bruto = novo_bruto
-        self.fluxo_liquido = self.liquidar(self.fluxo_bruto)
+        self.fluxo_liquido = self._liquidar_fluxo(self.fluxo_bruto)
         self.n = len(self.fluxo_bruto)
 
 
     # Métodos de Construção e Modificação do Fluxo de Caixa
     # Após cada modificação, é necessário atualizar os fluxos bruto e líquido
 
-    def adicionar_fluxo_pontual(self, valor, periodo):
+    def adicionar_fluxo_pontual(self, valor:float, periodo:int) -> None:
         if valor == 0: return
-        self.verificar_duracao(periodo)
-        self.fluxo_bruto[periodo] = self.juntar(self.fluxo_bruto[periodo],valor)
-        self.atualizar_fluxos()
+        self._verificar_duracao(periodo)
+        self.fluxo_bruto[periodo] = self._juntar(self.fluxo_bruto[periodo], valor)
+        self._atualizar_fluxos()
         # print(self.fluxo_bruto)
 
-    def adicionar_fluxo_uniforme(self, valor, fim, inicio=1):
+    def adicionar_fluxo_uniforme(self, valor:float, fim:int, inicio:int=1) -> None:
         if valor == 0: return
-        self.verificar_duracao(fim)
-        for periodo in np.arange(inicio,fim+1):
-            self.fluxo_bruto[periodo] = self.juntar(self.fluxo_bruto[periodo],valor)
-        self.atualizar_fluxos()
+        self._verificar_duracao(fim)
+        for periodo in np.arange(inicio, fim+1):
+            self.fluxo_bruto[periodo] = self._juntar(self.fluxo_bruto[periodo], valor)
+        self._atualizar_fluxos()
         # print(self.fluxo_bruto)
 
-    def verificar_duracao(self, periodo):
-        if self.n < periodo:
-            self.estender(periodo)
-
-    def estender(self, fim):
+    def estender(self, fim:int) -> None:
+        """Estende o fluxo de caixa acrescentando lançamentos nulos até o período especificado."""
         while fim >= len(self.fluxo_bruto): self.fluxo_bruto.append(0)
-        if len(self.fluxo_bruto) != self.n: self.atualizar_fluxos()
+        if len(self.fluxo_bruto) != self.n: self._atualizar_fluxos()
         # print(self.fluxo_bruto)
 
-    def juntar(self, valor1, valor2):
+    def encolher(self, fim:int) -> None:
+        """Encolhe o fluxo de caixa eliminando lançamentos após o período especificado."""
+        print("Atenção! Fluxos de caixa fora do novo período final serão perdidos!")
+        while fim < len(self.fluxo_bruto): del self.fluxo_bruto[-1] # remove último
+        if len(self.fluxo_bruto) != self.n: self._atualizar_fluxos()
+        # print(self.fluxo_bruto)
+
+    def _verificar_duracao(self, fim:int) -> None:
+        if self.n < fim: self.estender(fim)
+
+    def _juntar(self,
+                valor1: float | list,
+                valor2: float
+                ) -> float | list[float]:
+        
         if type(valor1) == list:
             valor1.append(valor2)
             return valor1
-        elif valor1 == 0:
-            return valor1 + valor2
-        else:
-            return [valor1,valor2]
+        
+        elif valor1 == 0: return valor2
+        
+        else: return [valor1, valor2]
 
 
     # Métodos Operadores Financeiros
 
-    def liquidar(self, valores):
-        """
-        Liquida um valor ou fluxo de caixa combinando lançamentos de mesmo período.
+    def _liquidar_fluxo(self, fluxo:list) -> list[float]:
+        """Liquida um fluxo de caixa combinando lançamentos de mesmo período.
 
         Args:
-            fluxo (list[float]): valor ou fluxo de caixa
+            fluxo (list[float | list[float]]): valor ou valores de fluxo de caixa
         """
-        if type(valores) != list: return valores
-        return [sum(v) if type(v) == list else v for v in valores]
+        if type(fluxo) != list: raise TypeError(ErrMsgTypeFluxo)
+        return [sum(f) if type(f) == list else f for f in fluxo]
 
-    def capitalizar(self, valor, taxa, periodos):
-        """
-        Capitaliza um valor ou lista de valores
-
-        Args:
-            valor (float): Valor a capitalizar
-            taxa (float): Taxa de capitalização
-            periodos (int): número de períodos de capitalização
-        """
-        return valor * (1+taxa)**periodos
-
-    def descapitalizar(self, valor, taxa, periodos):
-        """
-        Descapitaliza um valor ou lista de valores
-
-        Args:
-            valor (float): Valor a capitalizar
-            taxa (float): Taxa de descapitalização
-            periodos (int): número de períodos de descapitalização
-        """
-        return self.capitalizar(valor, taxa, -periodos)
-
-    def acumular(self, valores):
-        """
-        Acumula uma lista de valores
+    def _acumular_valores(self, valores:list[float]) -> list[float]:
+        """Acumula uma lista de valores de fluxo de caixa.
 
         Args:
             valores (list[float]): Valor ou lista de valores a acumular
         """
-        if type(valores) != list: return valores
+        if type(valores) != list: raise TypeError(ErrMsgTypeValores)
         return [sum(valores[:i+1]) for i in range(len(valores))]
 
-    def presente(self, valores, taxa):
-        """
-        Calcula o valor presente de um valor ou lista de valores
+    def _valor_presente(self, valores:list[float], taxa:float) -> list[float]:
+        """Calcula o valor presente de um valor ou lista de valores
 
         Args:
             valores (list[float]): valor ou lista de valores a trazer para valor presente
             taxa (float): taxa de descapitalização
         """
-        if type(valores) != list: return valores
-        return [self.descapitalizar(valor, taxa, periodo) for (periodo,valor) in enumerate(valores)]
+        if type(valores) != list: raise TypeError(ErrMsgTypeValores)
+        return [self._descapitalizar(valor, taxa, periodo) for (periodo,valor) in enumerate(valores)]
 
 
     # Métodos de cálculo das Métricas de Análise
 
-    def calcular_vpl(self, taxa):
-        """
-        Calcula o Valor Presente Líquido do projeto financeiro.
+    def calcular_vpl(self, tma:float = None) -> float:
+        """Calcula o Valor Presente Líquido do projeto financeiro.
 
         Args:
-            taxa (float): Taxa de descapitalização
+            taxa (float): Taxa de descapitalização.
         """
-        return sum(self.presente(self.fluxo_liquido, taxa))
+        return sum(self._valor_presente(self.fluxo_liquido, tma if tma else self.verificar_tma(tma)))
     
-    def calcular_tir(self):
-        """
-        Calcula a Taxa Interna de Retorno do projeto financeiro.
+    def calcular_tir(self, tol:float = 1e-5) -> float:
+        """Calcula a Taxa Interna de Retorno do projeto financeiro.
+
+        Args:
+            tol (float): Tolerância do erro de cálculo.
         """
         p = Polynomial(self.fluxo_liquido[::-1])
-        return p.roots().real[abs(p.roots().imag) < 1e-5][0] -1
+        return p.roots().real[abs(p.roots().imag) < tol][0] -1
 
     def calcular_tirm(self):
-        """
-        Calcula a Taxa Interna de Retorno Modificada do projeto financeiro.
-        """
-        vp = sum([self.descapitalizar(valor, self.tf, periodo) if valor < 0 else 0 for (periodo, valor) in enumerate(self.fluxo_liquido)])
-        vf = sum([self.capitalizar(valor, self.tr, periodo) if valor > 0 else 0 for (periodo, valor) in enumerate(self.fluxo_liquido)])
+        """Calcula a Taxa Interna de Retorno Modificada do projeto financeiro."""
+        vp = sum([self._descapitalizar(valor, self.tf, periodo) if valor < 0 else 0 for (periodo, valor) in enumerate(self.fluxo_liquido)])
+        vf = sum([self._capitalizar(valor, self.tr, periodo) if valor > 0 else 0 for (periodo, valor) in enumerate(self.fluxo_liquido)])
         return (-vf/vp)**(1/(self.n-1)) - 1
 
     def calcular_trc(self):
-        """
-        Calcula o Tempo de Retorno Contábil do projeto financeiro.
-        """
+        """Calcula o Tempo de Retorno Contábil do projeto financeiro."""
         return abs(self.lcm / self.fluxo_liquido[0])
 
     def calcular_payback_simples(self):
-        """
-        Calcula o Tempo de Retorno (Payback) simples do projeto financeiro.
-        """
-        return np.interp(0, self.acumular(self.fluxo_liquido), range(self.n))
+        """Calcula o Tempo de Retorno (Payback) simples do projeto financeiro."""
+        return np.interp(0, self._acumular_valores(self.fluxo_liquido), range(self.n))
 
     def calcular_payback_descontado(self):
-        """
-        Calcula o Tempo de Retorno (Payback) descontado do projeto financeiro.
-        """
-        return np.interp(0, self.acumular(self.presente(self.fluxo_liquido, self.tf)), range(self.n))
+        """Calcula o Tempo de Retorno (Payback) descontado do projeto financeiro."""
+        return np.interp(0, self._acumular_valores(self._valor_presente(self.fluxo_liquido, self.tf)), range(self.n))
 
 
     # Métodos de Avaliação das Métricas de Análise
     # Retornam True para análise favorável e False para análise desfavorável
 
-    def analisar_tudo(self, tma = None):
-        """
-        Analisa o projeto financeiro pelos métodos VPL, TIR, TIRM, Payback simples e descontado, e TRC.
-        Retorna um dict contendo bool de cada método; e um int da quantidade de True
+    def analisar_tudo(self, tma = None) -> dict[tuple[float,bool]]:
+        """Analisa o projeto financeiro pelos métodos VPL, TIR, TIRM, TRC, Payback simples e Payback descontado.
+        Retorna um dict contendo bool de cada método; e um int da quantidade de True.
 
         Args:
             tma (float): Taxa Mínima de Atratividade
@@ -194,39 +303,55 @@ class Projeto(object):
             vpl = self.analisar_vpl(tma),
             tir = self.analisar_tir(tma),
             tirm = self.analisar_tirm(tma),
+            trc = self.analisar_trc(tma),
             payback_simples = self.analisar_payback_simples(),
-            payback_descontado = self.analisar_payback_descontado(),
-            trc = self.analisar_trc(tma)
+            payback_descontado = self.analisar_payback_descontado()
             )
-        return resultados, sum(resultados.values())
+        pontos = sum([b[1] for b in resultados.values()])
+        return resultados, pontos
 
-    def analisar_vpl(self, tma = None):
-        return self.calcular_vpl(self.verificar_tma(tma)) > 0
+    def analisar_vpl(self, tma = None) -> tuple[float, bool]:
+        """Retorna o valor do VPL e se o projeto deve ser aceito por esta métrica."""
+        vpl = self.calcular_vpl(tma if tma else self.verificar_tma(tma))
+        return vpl, vpl > 0
     
-    def analisar_tir(self, tma = None):
-        return self.calcular_tir() > self.verificar_tma(tma)
+    def analisar_tir(self, tma = None) -> tuple[float, bool]:
+        """Retorna o valor da TIR e se o projeto deve ser aceito por esta métrica."""
+        tir = self.calcular_tir()
+        return tir, tir > (tma if tma else self.verificar_tma(tma))
     
-    def analisar_tirm(self, tma = None):
-        return self.calcular_tirm() > self.verificar_tma(tma)
+    def analisar_tirm(self, tma = None) -> tuple[float, bool]:
+        """Retorna o valor da TIRM e se o projeto deve ser aceito por esta métrica."""
+        tirm = self.calcular_tirm()
+        return tirm, tirm > (tma if tma else self.verificar_tma(tma))
     
-    def analisar_trc(self, tma = None):
-        return self.calcular_trc() > self.verificar_tma(tma)
+    def analisar_trc(self, tma = None) -> tuple[float, bool]:
+        """Retorna o valor do TRC e se o projeto deve ser aceito por esta métrica."""
+        trc = self.calcular_trc()
+        return trc, trc > (tma if tma else self.verificar_tma(tma))
 
-    def analisar_payback_simples(self):
-        return self.calcular_payback_simples() < self.tmr
+    def analisar_payback_simples(self) -> tuple[float, bool]:
+        """Retorna o valor do Payback Simples e se o projeto deve ser aceito por esta métrica."""
+        pbs = self.calcular_payback_simples()
+        return pbs, pbs < self.tmr
     
-    def analisar_payback_descontado(self):
-        return self.calcular_payback_descontado() < self.tmr
+    def analisar_payback_descontado(self) -> tuple[float, bool]:
+        """Retorna o valor do Payback Descontado e se o projeto deve ser aceito por esta métrica."""
+        pbd = self.calcular_payback_descontado()
+        return pbd, pbd < self.tmr
     
-    def verificar_tma(self, tma):
+    def verificar_tma(self, tma) -> float|None:
         if tma: return tma
         elif self.tma: return self.tma
-        else: raise ValueError("Taxa Mínima de Atratividade não especificada")
+        else: raise ValueError(ErrMsgNoTMA)
 
+
+############################################################
+# CompararProjetos: Classe para análise comparativa começa aqui
 
 class CompararProjetos(object):
 
-    def __init__(self, projetos:dict, tma:float = None):
+    def __init__(self, projetos:dict, tma:float|None = None):
         """
         Args:
             projetos (dict[Projeto]): Dicionário de instâncias da classe Projeto
@@ -271,7 +396,7 @@ class CompararProjetos(object):
     def comparar_tir(self):
         return dict([ (n, p.calcular_tir()) for n,p in self.projetos.items() ])
         
-
+    # TBD comparar_tirm(self)
 
     # Métodos de Seleção de Projetos
     # Retornam a key do projeto mais vantajoso para certa métrica de análise
@@ -292,12 +417,10 @@ class CompararProjetos(object):
         max_tir_key = max(tir_dict, key=tir_dict.get)
         return max_tir_key if tir_dict[max_tir_key] > tma else None
 
+############################################################
+# Testes começam aqui
 
-
-
-# TESTES
-
-def teste_projeto_I():
+def teste_projeto_I() -> None:
     """
     Teste de declaração de Projetos I
     Neste teste, crio um projeto P com fluxo bruto e outros atributos explícitos.
@@ -313,13 +436,16 @@ def teste_projeto_I():
     tmr = 2.5 # anos
     tma = 0.20
 
-    p = Projeto(fluxo,lcm,tr,tf,tmr,tma)
+    p = Projeto(fluxo,
+                AcrescentadorComposto,
+                DescontoRacionalComposto,
+                lcm,tr,tf,tmr,tma)
 
     # Cálculos
     print("\nCÁLCULOS")
     print("fluxo", p.fluxo_bruto)
     print("fluxo", p.fluxo_liquido)
-    print("vpl", p.calcular_vpl(tma))
+    print("vpl", p.calcular_vpl())
     print("tir", p.calcular_tir())
     print("tirm", p.calcular_tirm())
     print("payback", p.calcular_payback_simples())
@@ -339,8 +465,7 @@ def teste_projeto_I():
     print("\nANÁLISE COMPLETA")
     print(p.analisar_tudo())
 
-
-def teste_projeto_II():
+def teste_projeto_II() -> None:
     """
     Teste de declaração de Projetos II
     Neste teste, crio um projeto P com fluxo bruto vazio e outros atributos explícitos.
@@ -355,7 +480,10 @@ def teste_projeto_II():
     tmr = 2 # anos
     tma = 0.10
 
-    p = Projeto(fluxo,lcm,tr,tf,tmr,tma)
+    p = Projeto(fluxo,
+                AcrescentadorSimples,
+                DescontoRacionalSimples,
+                lcm,tr,tf,tmr,tma)
     p.adicionar_fluxo_pontual(-100000,0) # Investimento Inicial
     p.adicionar_fluxo_uniforme(20000,5) # Receitas Uniformes
     p.adicionar_fluxo_pontual(50000,5) # Receita Pontual
@@ -371,8 +499,7 @@ def teste_projeto_II():
     print("Fluxo Bruto:", p.fluxo_bruto)
     print("Fluxo Líquido", p.fluxo_liquido)
 
-
-def teste_comparacao_projetos_I():
+def teste_comparacao_projetos_I() -> None:
     """
     Teste de Comparação de Projetos I
     Neste teste, comparo três projetos, A, B e C, pelos métodos VPL, VPLa e TIR.
@@ -387,17 +514,17 @@ def teste_comparacao_projetos_I():
     # Projeto A
     fluxo_a = [-100000,25000,25000,25000,25000,175000] # R$
     lcm_a = 30000 # R$
-    a = Projeto(fluxo_a,lcm_a,tr,tf,tmr)
+    a = Projeto(fluxo_a,AcrescentadorComposto,DescontoComercialComposto,lcm_a,tr,tf,tmr)
 
     # Projeto B
     fluxo_b = [-90000,15000,25000,175000] # R$
     lcm_b = 35000 # R$
-    b = Projeto(fluxo_b,lcm_b,tr,tf,tmr)
+    b = Projeto(fluxo_b,AcrescentadorComposto,DescontoComercialComposto,lcm_b,tr,tf,tmr)
 
     # Projeto C
     fluxo_c = [-95000, 10000, 25000, 75000, 50000] # R$
     lcm_c = 20000 # R$
-    c = Projeto(fluxo_c,lcm_c,tr,tf,tmr)
+    c = Projeto(fluxo_c,AcrescentadorComposto,DescontoComercialComposto,lcm_c,tr,tf,tmr)
 
     # Projeto A vs Projeto B vs Projeto C
     abc = CompararProjetos(dict(A=a, B=b, C=c), tma)
@@ -417,8 +544,7 @@ def teste_comparacao_projetos_I():
     print(abc.comparar_tir())
     print("Melhor:", abc.selecionar_tir(tma))
 
-
-def teste_comparacao_projetos_II():
+def teste_comparacao_projetos_II() -> None:
     """
     Teste de Comparação de Projetos II (mais robusto e realista)
     Neste teste de comparação de projetos financeiros, exploro os métodos de construção e modificação do fluxo de caixa.
@@ -430,41 +556,42 @@ def teste_comparacao_projetos_II():
 
     tma = 0.05                              # Dado global
 
-    a = Projeto([],0,.1,.1,1)               # Situação atual
+    a = Projeto([],AcrescentadorComposto,
+                DescontoRacionalComposto,
+                0,.1,.1,1)                  # Situação atual
     a.adicionar_fluxo_uniforme(5*1000,24)   # Vendas = Lucro/peça * peças produzidas
     a.adicionar_fluxo_pontual(2000,24)      # Sucateio de máquina em fim de vida
     
-    b = Projeto([],0,.1,.1,1)               # Projeto "Upgrade"
+    b = Projeto([],AcrescentadorComposto,
+                DescontoRacionalComposto,
+                0,.1,.1,1)                  # Projeto "Upgrade"
     b.adicionar_fluxo_pontual(-20000,1)     # Investimento inicial
     b.adicionar_fluxo_uniforme(5*1200,48)   # Vendas = Lucro/peça * peças produzidas
     b.adicionar_fluxo_pontual(2000,48)      # Sucateio de máquina em fim de vida
 
     ab = CompararProjetos(dict(A=a,B=b))
     
-    print(f"\nProjeto A\nn(A)={a.n}\nFluxo Líquido A: {a.fluxo_liquido}")
-    print(f"\nProjeto B\nn(B)={b.n}\nFluxo Líquido B: {b.fluxo_liquido}")
+    print(f"""\nProjeto A\nn(A)= {a.n}\nFluxo Líquido A: {a.fluxo_liquido}""")
+    print(f"""\nProjeto B\nn(B)= {b.n}\nFluxo Líquido B: {b.fluxo_liquido}""")
 
     print("\nComparação VPLa")                # Comparação e seleção pelo método VPLa
     print(ab.comparar_vpla(tma))
-    print("Melhor: ",ab.selecionar_vpla(tma))
+    print("Melhor: ", ab.selecionar_vpla(tma))
     
     print("\nExtensão do Projeto A para duração do Projeto B")
-    a.estender(48)        # Extensão do projeto A, sem novas receitas
+    a.estender(b.n)        # Extensão do projeto A, sem novas receitas
+    print(f"""\nFluxo Líquido A: {a.fluxo_liquido}""")
 
     print("\nComparação VPL")                 # Comparação e seleção pelo método VPL
     print(ab.comparar_vpl(tma))
-    print("Melhor: ",ab.selecionar_vpl(tma))
+    print("Melhor: ", ab.selecionar_vpl(tma))
 
 
+############################################################
 
-def main():
-
-    print("Executando main!")
-
+def main() -> None:
+    pass
 
 
-    # Sucesso!
-    print("Main executado com sucesso!")
-
-if __name__ == "__main__":
-    main()
+############################################################
+if __name__ == "__main__": main()
